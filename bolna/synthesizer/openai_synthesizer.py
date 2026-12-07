@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 from openai import DEFAULT_MAX_RETRIES, DEFAULT_TIMEOUT, AsyncOpenAI, DefaultAsyncHttpxClient
 
 from .base_synthesizer import BaseSynthesizer
-from .pcm_shaping import FINAL_TAIL_MS, PcmEdgeTrimmer, split_speakable
+from .pcm_shaping import FINAL_TAIL_MS, PcmEdgeTrimmer, silence_pcm, split_speakable
 from bolna.constants import OPENAI_TTS_SPEED_MAX, OPENAI_TTS_SPEED_MIN
 from bolna.helpers.function_calling_helpers import SSRFError, guarded_transport, validate_outbound_url
 from bolna.helpers.logger_config import configure_logger
@@ -199,13 +199,13 @@ class OPENAISynthesizer(BaseSynthesizer):
             raise SSRFError(f"Custom TTS endpoint rejected: {reason}") from None
         self._endpoint_checked = True
 
-    def _speech_request(self, text, response_format):
+    def _speech_request(self, text, response_format, speed=None):
         return {
             "model": self.model,
             "voice": self.voice,
             "response_format": response_format,
             "input": text,
-            "speed": self.speed,
+            "speed": self.speed if speed is None else speed,
             "extra_body": self._request_extras(),
         }
 
@@ -273,14 +273,17 @@ class OPENAISynthesizer(BaseSynthesizer):
         audio = self.pcm_resampler.process(data) if data else b""
         return pcm_to_ulaw(audio) if self.use_mulaw and audio else audio
 
-    async def _stream_pcm(self, text, tail_ms, pad_tail):
-        """One request as _PcmChunks, the last closing it with tail_ms of silence after the speech, padded to it when
-        pad_tail."""
+    async def _stream_pcm(self, text, tail_ms, pad_tail, speed=None, pause_before_ms=0):
+        """One request as _PcmChunks, with optional pre-speech silence and tail_ms of trailing silence."""
         await self._check_endpoint()
+        if pause_before_ms > 0:
+            lead = self._convert_pcm_chunk(silence_pcm(self.pcm_sample_rate, pause_before_ms))
+            if lead:
+                yield _PcmChunk(lead)
         # Silence inside the speech passes on as it arrives, up to the tail's length; only the excess waits.
         trimmer = PcmEdgeTrimmer(self.pcm_sample_rate, pass_ms=tail_ms)
         async with self.async_client.audio.speech.with_streaming_response.create(
-            **self._speech_request(text, "pcm")
+            **self._speech_request(text, "pcm", speed=speed)
         ) as response:
             async for chunk in response.iter_bytes():
                 audio = self._convert_pcm_chunk(trimmer.feed(chunk))
@@ -367,9 +370,20 @@ class OPENAISynthesizer(BaseSynthesizer):
                     self._turn_dropped = False
                 continue
 
-            text = f"{self._held_text} {text or ''}".strip()
-            # A piece that stops mid-sentence would be rendered as a sentence of its own; its end waits for the rest.
-            text, self._held_text, pause_ms = (text, "", FINAL_TAIL_MS) if final else split_speakable(text)
+            prosody_speed = meta_info.get("prosody_speed")
+            pause_before_ms = int(meta_info.get("pause_before_ms") or 0)
+            pause_after_ms = int(meta_info.get("pause_after_ms") or 0)
+            display_text = meta_info.get("display_text")
+            if prosody_speed is not None or pause_before_ms or pause_after_ms or display_text is not None:
+                text = f"{self._held_text} {text or ''}".strip()
+                self._held_text = ""
+                pause_ms = max(FINAL_TAIL_MS if final else 0, pause_after_ms)
+                transcript_text = display_text if display_text is not None else text
+            else:
+                text = f"{self._held_text} {text or ''}".strip()
+                # A piece that stops mid-sentence would be rendered as a sentence of its own; its end waits for the rest.
+                text, self._held_text, pause_ms = (text, "", FINAL_TAIL_MS) if final else split_speakable(text)
+                transcript_text = text
 
             meta_info["format"] = "mulaw" if self.use_mulaw else "pcm"
             meta_info["text"] = text
@@ -389,7 +403,15 @@ class OPENAISynthesizer(BaseSynthesizer):
                     return None if self.should_synthesize_response(sequence_id) else _StreamStop.RETIRED
 
                 try:
-                    async with aclosing(self._stream_pcm(text, pause_ms, pad_tail=not final)) as stream:
+                    async with aclosing(
+                        self._stream_pcm(
+                            text,
+                            pause_ms,
+                            pad_tail=(not final) or pause_after_ms > 0,
+                            speed=prosody_speed,
+                            pause_before_ms=pause_before_ms,
+                        )
+                    ) as stream:
                         # Checked before every read too: a barge-in while this loop sat at its yield cancelled none.
                         while (outcome := stopped()) is None:
                             try:
@@ -408,7 +430,7 @@ class OPENAISynthesizer(BaseSynthesizer):
                             if chunk is _WOKEN or stopped():
                                 continue
                             if chunk.audio:
-                                yield self._audio_packet(chunk, meta_info, text, started)
+                                yield self._audio_packet(chunk, meta_info, transcript_text, started)
                 except asyncio.CancelledError:
                     # Cancelled from outside, as a pool switch does: the leg's next reply starts clean.
                     self._reset_pcm_stream()

@@ -77,6 +77,7 @@ from bolna.helpers.function_calling_helpers import (
 )
 from bolna.helpers.prompt_transcript import with_prompt_transcript
 from bolna.helpers.conversation_history import ConversationHistory
+from bolna.helpers.prosody_stream import ProsodyStreamProcessor, infer_caller_prosody, strip_prosody_tags
 from .base_manager import BaseManager
 from .interruption_manager import InterruptionManager
 from bolna.agent_types import *
@@ -3988,7 +3989,29 @@ class TaskManager(BaseManager):
             meta_info["message_category"] = "filler"
 
         if next_step == "synthesizer" and not should_bypass_synth:
-            if text_chunk and text_chunk.strip():
+            processor = meta_info.get("_prosody_processor") if not is_filler else None
+            if processor is not None:
+                is_end = bool(meta_info.get("end_of_llm_stream"))
+                segments = processor.feed(text_chunk or "", final=is_end)
+                if segments:
+                    self.claim_turn_audio_flush()
+                    for idx, seg in enumerate(segments):
+                        seg_meta = dict(meta_info)
+                        seg_meta.pop("_prosody_processor", None)
+                        seg_meta["end_of_llm_stream"] = is_end and idx == len(segments) - 1
+                        seg_meta["prosody_speed"] = seg.speed
+                        seg_meta["pause_before_ms"] = seg.pause_before_ms
+                        seg_meta["pause_after_ms"] = seg.pause_after_ms
+                        seg_meta["display_text"] = seg.display_text
+                        task = asyncio.create_task(self._synthesize(create_ws_data_packet(seg.spoken_text, seg_meta)))
+                        self.synthesizer_tasks.append(asyncio.ensure_future(task))
+                    self._turn_eos_forwarded = is_end
+                    return
+                if is_end and not self._turn_audio_flushed.is_set() and not self._turn_eos_forwarded:
+                    text_chunk = ""
+                else:
+                    return
+            elif text_chunk and text_chunk.strip():
                 self.claim_turn_audio_flush()
             elif (
                 self.stream
@@ -5177,7 +5200,7 @@ class TaskManager(BaseManager):
             self.__store_into_history(
                 meta_info,
                 messages,
-                llm_response,
+                strip_prosody_tags(llm_response),
                 should_trigger_function_call=should_trigger_function_call,
                 input_tokens=actual_input_tokens,
                 output_tokens=actual_output_tokens,
@@ -5256,6 +5279,7 @@ class TaskManager(BaseManager):
         should_bypass_synth = "bypass_synth" in meta_info and meta_info["bypass_synth"] is True
         next_step = self._get_next_step(sequence, "llm")
         meta_info["llm_start_time"] = time.time()
+        meta_info["_prosody_processor"] = ProsodyStreamProcessor(infer_caller_prosody(message.get("data")))
         self._append_eager_llm_stub(meta_info)
 
         if meta_info.get(CHAT_OPENING_META_KEY):

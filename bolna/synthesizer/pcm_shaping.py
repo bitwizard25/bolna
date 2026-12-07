@@ -116,3 +116,12 @@ class PcmEdgeTrimmer:
         if pad:
             tail += bytes(keep - len(tail))
         return tail
+
+
+def silence_pcm(sample_rate, duration_ms):
+    """Return 16-bit mono PCM silence frames for duration_ms (rounded down to 10ms frames)."""
+    if duration_ms <= 0 or sample_rate <= 0:
+        return b""
+    frame_bytes = sample_rate * _FRAME_MS // 1000 * 2
+    frames = duration_ms // _FRAME_MS
+    return bytes(frames * frame_bytes)
